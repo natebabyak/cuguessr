@@ -1,3 +1,5 @@
+import { count, eq, sum, useLiveQuery } from "@tanstack/react-db";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import type { Feature, LineString } from "geojson";
 import {
@@ -11,11 +13,18 @@ import {
   Send,
 } from "lucide-react";
 import { animate } from "motion";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Layer, Marker, Source, type MapRef } from "react-map-gl/maplibre";
 
 import { authClient } from "#/lib/auth-client";
 import { DEFAULT_LAT, DEFAULT_LNG, DEFAULT_ZOOM } from "#/lib/constants";
+import { getRoundResultsCollection } from "#/lib/daily-collections";
+import {
+  dailyQueryKeys,
+  roundResultsQueryOptions,
+  sessionQueryOptions,
+  type DailyGameData,
+} from "#/lib/daily-queries";
 import { submitGuessFn } from "#/lib/round-results.functions";
 import type { Coordinates } from "#/lib/scoring";
 
@@ -29,75 +38,129 @@ import { ButtonGroup } from "./ui/button-group";
 import { Item, ItemContent, ItemDescription, ItemTitle } from "./ui/item";
 import { toast } from "./ui/toast";
 
-type RoundResult = {
-  roundId: number;
-  distance: number;
-  points: number;
-  latitude: number;
-  longitude: number;
-  photo: Coordinates;
-};
+export function DailyGame({ game }: { game: DailyGameData }) {
+  const queryClient = useQueryClient();
+  const { data: session, isPending: isSessionPending } = useQuery(sessionQueryOptions());
+  const userId = session?.user.id;
 
-type Game = {
-  id: number;
-  date: string;
-  rounds: {
-    id: number;
-    photo: { id: number; objectKey: string; height: number; width: number; rotation: number };
-  }[];
-};
+  const roundResultsCollection = useMemo(
+    () => (userId ? getRoundResultsCollection(queryClient, game.id, userId) : null),
+    [queryClient, game.id, userId],
+  );
 
-export function DailyGame({
-  game,
-  savedRoundResults,
-}: {
-  game: Game;
-  savedRoundResults: RoundResult[];
-}) {
-  const { data: session, isPending } = authClient.useSession();
+  const { data: roundResults = [] } = useLiveQuery({
+    queryKey: ["daily-round-results", game.id, userId ?? "guest"],
+    query: (q) => (roundResultsCollection ? q.from({ r: roundResultsCollection }) : undefined),
+  });
+
+  const { data: progress } = useLiveQuery({
+    queryKey: ["daily-round-progress", game.id, userId ?? "guest"],
+    query: (q) =>
+      roundResultsCollection
+        ? q
+            .from({ r: roundResultsCollection })
+            .select(({ r }) => ({
+              totalPoints: sum(r.points),
+              completedCount: count(r.roundId),
+            }))
+            .findOne()
+        : undefined,
+  });
+
   const sessionRequest = useRef(false);
-  const submissionRequest = useRef(false);
+  const submittingRoundRef = useRef<number | null>(null);
   const mapRef = useRef<MapRef>(null);
   const [cursor, setCursor] = useState<"crosshair" | "grabbing">("crosshair");
   const [guess, setGuess] = useState<Coordinates | null>(null);
-  const [roundResults, setRoundResults] = useState(savedRoundResults);
   const [roundIndex, setRoundIndex] = useState(() =>
-    game.rounds.findIndex(
-      (round) => !savedRoundResults.some((result) => result.roundId === round.id),
-    ),
+    game.rounds.findIndex((round) => !roundResults.some((result) => result.roundId === round.id)),
   );
   const [isRoundOver, setIsRoundOver] = useState(false);
-  const [isSubmitting, setIsSubmitting] = useState(false);
   const [isPhotoOpen, setIsPhotoOpen] = useState(true);
-  const [showResults, setShowResults] = useState(roundIndex === -1);
+  const [showResults, setShowResults] = useState(() => roundIndex === -1);
   const [sessionError, setSessionError] = useState(false);
 
-  async function createGuestSession() {
+  const createGuestSession = useCallback(async () => {
     if (sessionRequest.current) return;
     sessionRequest.current = true;
     setSessionError(false);
     try {
       const result = await authClient.signIn.anonymous();
       if (result.error) throw new Error(result.error.message);
+
+      const nextSession = await queryClient.fetchQuery({
+        ...sessionQueryOptions(),
+        staleTime: 0,
+      });
+      if (!nextSession) throw new Error("Missing guest session");
+
+      const resultsKey = roundResultsQueryOptions(game.id, nextSession.user.id).queryKey;
+      if (queryClient.getQueryData(resultsKey) === undefined) {
+        queryClient.setQueryData(resultsKey, []);
+      }
     } catch {
       setSessionError(true);
       toast.add({ title: "Couldn’t start your game session. Please try again.", type: "error" });
     } finally {
       sessionRequest.current = false;
     }
-  }
+  }, [game.id, queryClient]);
 
   useEffect(() => {
-    if (!isPending && !session) void createGuestSession();
-  }, [isPending, session]);
+    if (!isSessionPending && !session) void createGuestSession();
+  }, [isSessionPending, session, createGuestSession]);
 
   const currentRound = game.rounds[roundIndex];
-  const currentResult = roundResults.find((result) => result.roundId === currentRound?.id);
+  const currentRoundId = currentRound?.id;
+
+  const { data: currentResult } = useLiveQuery({
+    queryKey: ["daily-current-round", game.id, userId ?? "guest", currentRoundId ?? -1],
+    query: (q) =>
+      roundResultsCollection && currentRoundId !== undefined
+        ? q
+            .from({ r: roundResultsCollection })
+            .where(({ r }) => eq(r.roundId, currentRoundId))
+            .findOne()
+        : undefined,
+  });
+
+  const totalPoints = progress?.totalPoints ?? 0;
+  const completedCount = progress?.completedCount ?? 0;
+  const hasRemainingRounds = completedCount < game.rounds.length;
   const answer = isRoundOver ? currentResult?.photo : undefined;
-  const totalPoints = roundResults.reduce((total, result) => total + result.points, 0);
-  const hasRemainingRounds = game.rounds.some(
-    (round) => !roundResults.some((result) => result.roundId === round.id),
-  );
+
+  const submitGuessMutation = useMutation({
+    mutationFn: (input: { roundId: number; latitude: number; longitude: number }) =>
+      submitGuessFn({ data: input }),
+    onSuccess: async (result) => {
+      const activeCollection =
+        roundResultsCollection ??
+        (userId ? getRoundResultsCollection(queryClient, game.id, userId) : null);
+      if (activeCollection) {
+        await activeCollection.utils.writeUpsert(result);
+      }
+
+      setGuess({ latitude: result.latitude, longitude: result.longitude });
+      setIsPhotoOpen(false);
+      setIsRoundOver(true);
+
+      const nextCompletedCount = activeCollection ? activeCollection.size : completedCount + 1;
+      if (nextCompletedCount >= game.rounds.length) {
+        void queryClient.invalidateQueries({ queryKey: dailyQueryKeys.leaderboard(game.date) });
+        if (session && !session.user.isAnonymous) {
+          void queryClient.invalidateQueries({ queryKey: dailyQueryKeys.streaks(session.user.id) });
+        }
+      }
+    },
+    onError: () => {
+      toast.add({ title: "Couldn’t save your guess. Please try again.", type: "error" });
+    },
+    onSettled: () => {
+      submittingRoundRef.current = null;
+    },
+  });
+
+  const isSubmitting = submitGuessMutation.isPending;
 
   const line = useMemo<Feature<LineString> | null>(() => {
     if (!guess || !answer) return null;
@@ -158,25 +221,20 @@ export function DailyGame({
     };
   }, [isRoundOver, guess, answer, showResults]);
 
-  async function handleSubmitGuess() {
-    if (!guess || !currentRound || !session || isRoundOver || submissionRequest.current) return;
-    submissionRequest.current = true;
-    setIsSubmitting(true);
-    try {
-      const result = await submitGuessFn({ data: { roundId: currentRound.id, ...guess } });
-      setRoundResults((previous) => [
-        ...previous.filter((r) => r.roundId !== result.roundId),
-        result,
-      ]);
-      setGuess({ latitude: result.latitude, longitude: result.longitude });
-      setIsPhotoOpen(false);
-      setIsRoundOver(true);
-    } catch {
-      toast.add({ title: "Couldn’t save your guess. Please try again.", type: "error" });
-    } finally {
-      submissionRequest.current = false;
-      setIsSubmitting(false);
+  function handleSubmitGuess() {
+    if (
+      !guess ||
+      !currentRound ||
+      !session ||
+      isRoundOver ||
+      submitGuessMutation.isPending ||
+      submittingRoundRef.current !== null
+    ) {
+      return;
     }
+
+    submittingRoundRef.current = currentRound.id;
+    submitGuessMutation.mutate({ roundId: currentRound.id, ...guess });
   }
 
   function nextRound() {
@@ -184,9 +242,14 @@ export function DailyGame({
       setShowResults(true);
       return;
     }
-    setRoundIndex(
-      game.rounds.findIndex((round) => !roundResults.some((result) => result.roundId === round.id)),
+    const nextIndex = game.rounds.findIndex(
+      (round) => !roundResults.some((result) => result.roundId === round.id),
     );
+    if (nextIndex === -1) {
+      setShowResults(true);
+      return;
+    }
+    setRoundIndex(nextIndex);
     setIsRoundOver(false);
     setGuess(null);
     setIsPhotoOpen(true);
@@ -318,12 +381,13 @@ export function DailyGame({
             <Button onClick={() => void createGuestSession()}>Retry sign-in</Button>
           ) : (
             <Button
-              disabled={!guess || isSubmitting || isPending || !session}
-              onClick={() => void handleSubmitGuess()}
+              disabled={!guess || isSubmitting || isSessionPending || !session}
+              onClick={handleSubmitGuess}
               size="lg"
               className="shadow-md"
             >
-              {isSubmitting ? <LoaderCircle className="animate-spin" /> : <Send />}Submit Guess
+              {isSubmitting ? <LoaderCircle className="animate-spin" /> : <Send />}
+              {isSubmitting ? "Submitting…" : "Submit Guess"}
             </Button>
           )}
         </div>

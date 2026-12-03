@@ -1,5 +1,6 @@
 import { SiDiscord, SiGithub, SiReddit } from "@icons-pack/react-simple-icons";
 import { formOptions, revalidateLogic, useForm, useStore } from "@tanstack/react-form";
+import { useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, redirect, useRouter } from "@tanstack/react-router";
 import { REGEXP_ONLY_DIGITS } from "input-otp";
 import { useState } from "react";
@@ -19,11 +20,12 @@ import {
 import { Input } from "#/components/ui/input";
 import { InputOTP, InputOTPGroup, InputOTPSlot } from "#/components/ui/input-otp";
 import { authClient } from "#/lib/auth-client";
-import { getSession } from "#/lib/auth.functions";
+import { clearRoundResultsCollections } from "#/lib/daily-collections";
+import { dailyQueryKeys, sessionQueryOptions } from "#/lib/daily-queries";
 
 export const Route = createFileRoute("/login")({
-  beforeLoad: async () => {
-    const session = await getSession();
+  beforeLoad: async ({ context: { queryClient } }) => {
+    const session = await queryClient.fetchQuery(sessionQueryOptions());
 
     if (session && !session.user.isAnonymous) {
       throw redirect({
@@ -58,6 +60,7 @@ const loginFormOptions = formOptions({
 
 function Login() {
   const router = useRouter();
+  const queryClient = useQueryClient();
   const [step, setStep] = useState<"email" | "otp">("email");
   const [error, setError] = useState<string | null>(null);
   const [provider, setProvider] = useState<string | null>(null);
@@ -84,6 +87,10 @@ function Login() {
           return;
         }
 
+        clearRoundResultsCollections(queryClient);
+        queryClient.removeQueries({ queryKey: dailyQueryKeys.allRoundResults });
+        queryClient.removeQueries({ queryKey: dailyQueryKeys.allStreaks });
+        await queryClient.invalidateQueries({ queryKey: dailyQueryKeys.session });
         await router.invalidate();
         await router.navigate({ to: "/" });
       } catch {
