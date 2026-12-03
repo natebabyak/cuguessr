@@ -1,3 +1,4 @@
+import { useSuspenseQuery } from "@tanstack/react-query";
 import { createFileRoute, Link, notFound } from "@tanstack/react-router";
 import { TrophyIcon } from "lucide-react";
 
@@ -13,21 +14,22 @@ import {
   ItemMedia,
   ItemTitle,
 } from "#/components/ui/item";
+import { dailyLeaderboardQueryOptions } from "#/lib/daily-queries";
 import { getGameNumber, isAvailableGameDate } from "#/lib/game";
-import { getDailyLeaderboardFn } from "#/lib/game-results.functions";
 
 export const Route = createFileRoute("/leaderboard/$date")({
-  loader: async ({ params }) => {
+  loader: async ({ context: { queryClient }, params }) => {
     if (!isAvailableGameDate(params.date)) throw notFound();
 
-    const board = await getDailyLeaderboardFn({ data: { date: params.date } });
-    return { board };
+    await queryClient.fetchQuery(dailyLeaderboardQueryOptions(params.date));
+    return { date: params.date };
   },
   component: RouteComponent,
 });
 
 function RouteComponent() {
-  const { board } = Route.useLoaderData();
+  const { date } = Route.useLoaderData();
+  const { data: board } = useSuspenseQuery(dailyLeaderboardQueryOptions(date));
   const gameNumber = getGameNumber(board.date);
 
   return (

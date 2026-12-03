@@ -1,14 +1,13 @@
+import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { ArrowLeftIcon, FlameIcon, Share2Icon, TrophyIcon } from "lucide-react";
 import { motion } from "motion/react";
-import { useEffect, useState } from "react";
 
 import { Button, buttonVariants } from "#/components/ui/button";
 import { Item, ItemContent } from "#/components/ui/item";
 import { toast } from "#/components/ui/toast";
-import { authClient } from "#/lib/auth-client";
+import { sessionQueryOptions, userStreaksQueryOptions } from "#/lib/daily-queries";
 import { getGameNumber } from "#/lib/game";
-import { getUserStreaksFn } from "#/lib/game-results.functions";
 
 function getEmoji(points: number) {
   if (points >= 3750) return "🟩";
@@ -16,12 +15,6 @@ function getEmoji(points: number) {
   if (points >= 1250) return "🟨";
   return "🟥";
 }
-
-type UserStreaks = {
-  currentStreak: number;
-  bestStreak: number;
-  lastCompletedDate: string | null;
-};
 
 export function Results({
   date,
@@ -34,32 +27,15 @@ export function Results({
     points: number;
   }[];
 }) {
-  const { data: session } = authClient.useSession();
-  const [streaks, setStreaks] = useState<UserStreaks | null>(null);
-  const isSignedIn = Boolean(session && !session.user.isAnonymous);
+  const { data: session } = useQuery(sessionQueryOptions());
+  const userId = session && !session.user.isAnonymous ? session.user.id : null;
+  const { data: streaks } = useQuery({
+    ...userStreaksQueryOptions(userId ?? ""),
+    enabled: userId !== null,
+  });
   const gameNumber = getGameNumber(date);
   const totalPoints = roundResults.reduce((acc, { points }) => acc + points, 0).toLocaleString();
   const emojis = roundResults.map(({ points }) => getEmoji(points)).join(" ");
-
-  useEffect(() => {
-    if (!isSignedIn) {
-      setStreaks(null);
-      return;
-    }
-
-    let cancelled = false;
-    void getUserStreaksFn()
-      .then((result) => {
-        if (!cancelled) setStreaks(result);
-      })
-      .catch(() => {
-        if (!cancelled) setStreaks(null);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [isSignedIn]);
 
   async function handleShareResults() {
     const shareText = [
